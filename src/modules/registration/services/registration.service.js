@@ -410,6 +410,22 @@ async function confirmDocument(userId, registrationId, { docType, documentUrl, o
   return toDocumentPublic(doc, { verified: true, extracted });
 }
 
+// A document the member shared from DigiLocker (see modules/digilocker). Already issued and signed by
+// the government department, so there is no OCR and no "is this correct?" step: what DigiLocker
+// gave is saved the same way a confirmed OCR read is. `ocrDocType` is the document's own type
+// (PAN, DRIVING_LICENCE); `docType` is the upload slot it answers (PAN, PERMANENT_ADDRESS_PROOF).
+// The document URL is the stored PDF when IPRS keeps copies, otherwise a digilocker:// reference.
+async function saveDigiLockerDocument(userId, { docType, ocrDocType, extracted, documentUrl }) {
+  const normalized = normalizeExtracted(ocrDocType, extracted);
+  await persistExtracted(userId, ocrDocType, normalized, docType);
+
+  const account = await registrationRepository.findByAccountId(userId);
+  if (!account) throw notFoundError('Registration not found');
+  // OcrStatus 1 = no OCR ran (see writeDocumentRow's callers); OcrExtract says where it came from.
+  const doc = await writeDocumentRow(account, userId, docType, documentUrl, 1, normalized);
+  return toDocumentPublic(doc, { verified: true, extracted: normalized });
+}
+
 // What OcrExtract holds for a document OCR turned away. `ocrFailure` is the structured context
 // the translator rebuilds the refusal from in the member's language; `failureReason` is the
 // reader's own English, kept for English members and for the logs.
@@ -991,6 +1007,7 @@ export const registrationService = {
   getStatus,
   saveDocument,
   confirmDocument,
+  saveDigiLockerDocument,
   saveConversationField,
   copyPermanentAddressToCurrent,
   isEmailTakenByAnotherAccount,
