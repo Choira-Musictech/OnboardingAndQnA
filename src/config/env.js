@@ -233,6 +233,35 @@ const envSchema = z.object({
   ESIGN_RESULT_URL: z.string().default('http://localhost:5173/esign/result'),
   // Where unsigned and signed PDFs are kept (relative to the backend folder).
   ESIGN_STORAGE_DIR: z.string().default('uploads/esign'),
+
+  /* DigiLocker (Requester API v1.12): an Indian individual member shares their PAN and driving
+     licence from DigiLocker instead of uploading photos for OCR. See modules/digilocker. */
+  // Off by default: with it off, the chat never offers DigiLocker and nothing else changes.
+  DIGILOCKER_ENABLED: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
+  // http = the real DigiLocker; stub = a built-in consent page and sample documents, for local work
+  // before the partner-portal credentials exist.
+  DIGILOCKER_PROVIDER: z.enum(['http', 'stub']).default('stub'),
+  DIGILOCKER_BASE_URL: z.string().default('https://api.digitallocker.gov.in/public/oauth2'),
+  DIGILOCKER_CLIENT_ID: z.string().optional(),
+  DIGILOCKER_CLIENT_SECRET: z.string().optional(),
+  // Public URL of GET /digilocker/callback. Must match the redirect URI registered on the partner
+  // portal exactly.
+  DIGILOCKER_REDIRECT_URI: z.string().default('http://localhost:4000/digilocker/callback'),
+  // Frontend page the member lands on after DigiLocker (?status=success|cancelled|failed).
+  DIGILOCKER_RESULT_URL: z.string().default('http://localhost:5173/digilocker/result'),
+  // Shown on DigiLocker's consent screen - only document types approved for this client id.
+  DIGILOCKER_REQ_DOCTYPES: z.string().default('PANCR,DRVLC'),
+  DIGILOCKER_REQUEST_TIMEOUT_MS: z.coerce.number().int().positive().default(20000),
+  // DigiLocker's terms forbid keeping documents after the transaction unless a law requires it.
+  // false = keep only the details read from them; true = also keep the PDF, like an upload (only once
+  // IPRS confirms it must keep KYC copies).
+  DIGILOCKER_STORE_FILES: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
 });
 
 const parsed = envSchema.safeParse(process.env);

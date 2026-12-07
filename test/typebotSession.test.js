@@ -25,6 +25,7 @@ import { appError } from '../src/shared/errors.js';
 import { typebotClient, isDeadSessionError } from '../src/modules/conversation/services/typebot/typebotClient.js';
 import { typebotSessionStore } from '../src/modules/conversation/services/typebot/typebotSessionStore.js';
 import { handle, handleUpload } from '../src/modules/conversation/engines/registrationEngine.js';
+import { conversationJournalService, REPLAY_STOP } from '../src/modules/conversation/services/conversationJournal.service.js';
 import { paymentService } from '../src/modules/payment/services/payment.service.js';
 import { esignService } from '../src/modules/esign/services/esign.service.js';
 import { prisma } from '../src/shared/prisma.js';
@@ -320,6 +321,49 @@ test('an expired session during upload clears it and hands back a usable questio
   assert.match(texts(res), /timed out/i);
   assert.match(texts(res), /wasn't attached/i, 'the member is told the file did not go through');
   assert.equal(typebotSessionStore.get(USER).sessionId, 'fresh-session');
+});
+
+test('an upload after a backend restart rebuilds the session from the journal and lands on that step', async () => {
+  const FILE_INPUT = { id: 'bank-block', type: 'file input', options: { variableId: 'vsomefileinputxxxxxxxxxxx' } };
+  stubClient({ continueChat: () => { throw new Error('should not be called'); } });
+  const original = { ...conversationJournalService };
+  conversationJournalService.countTurns = async () => 13;
+  conversationJournalService.loadJournal = async () => [];
+  conversationJournalService.replayJournal = async () => ({
+    response: { input: FILE_INPUT, messages: [] }, replayed: 13, stop: REPLAY_STOP.COMPLETE, transcript: [],
+  });
+  const asked = [];
+  typebotClient.generateUploadUrl = async (args) => { asked.push(args); throw new Error('stop here'); };
+  // No session in the store: the restart took it.
+  try {
+    await assert.rejects(handleUpload({
+      userId: USER,
+      token: 't',
+      file: { originalname: 'bank.jpg', mimetype: 'image/jpeg', size: 1000, buffer: Buffer.from('x') },
+    }), /stop here/);
+  } finally {
+    Object.assign(conversationJournalService, original);
+  }
+
+  assert.equal(asked.length, 1, 'the upload went ahead instead of "no active file-upload step"');
+  assert.equal(asked[0].blockId, FILE_INPUT.id);
+  assert.equal(asked[0].sessionId, 'fresh-session');
+});
+
+test('an upload with no session and nothing journalled is still refused', async () => {
+  stubClient({ continueChat: () => { throw new Error('should not be called'); } });
+  const original = conversationJournalService.countTurns;
+  conversationJournalService.countTurns = async () => 0;
+  try {
+    await assert.rejects(handleUpload({
+      userId: USER,
+      token: 't',
+      file: { originalname: 'bank.jpg', mimetype: 'image/jpeg', size: 1000, buffer: Buffer.from('x') },
+    }), /No active file-upload step/);
+  } finally {
+    conversationJournalService.countTurns = original;
+  }
+  assert.equal(calls.startChat.length, 0);
 });
 
 // --- a blank message is a start call, not an answer -------------------------
