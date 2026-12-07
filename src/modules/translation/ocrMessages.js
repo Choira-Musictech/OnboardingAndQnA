@@ -39,6 +39,10 @@ const TEMPLATES = {
     '{friendly} could not be verified right now. This is not a finding against the document - please try again.',
   NAME_MISMATCH:
     "The name does not match the name on this document. Check the spelling, or upload a document in this member's name.",
+  // Raised by this app, not the OCR service: an address proof that was read but shows no address
+  // (see registration.service.js's runOcr).
+  ADDRESS_NOT_FOUND:
+    'We could not find an address in this document. Upload the page that shows your address, or choose another address proof.',
   WRONG_DOCUMENT_TYPE:
     'This looks like {article} {detected}, not {article} {expected}. Please upload your {expected}.',
   WRONG_DOCUMENT_TYPE_UNRECOGNISED:

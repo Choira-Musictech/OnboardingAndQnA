@@ -155,6 +155,20 @@ const ADDRESS_COLUMN_BY_SLOT = {
 // together (same permanent-vs-current split), so whichever one gets written, its pincode sibling
 // does too.
 const PINCODE_COLUMN_BY_ADDRESS_COLUMN = { AccountAddress: 'Pincode', AccountAddress_PR: 'Pincode_PR' };
+// Every address-proof upload slot, including COMM_ADDRESS_PROOF (whose address is not stored). A
+// document uploaded here proves where the member lives, not who they are, and it may belong to
+// someone else (a parent's passport, a landlord's bill) - so it must not overwrite personal details.
+const ADDRESS_PROOF_SLOTS = new Set([
+  DOC_TYPES.PERMANENT_ADDRESS_PROOF,
+  DOC_TYPES.CURRENT_ADDRESS_PROOF,
+  DOC_TYPES.REGISTERED_ADDRESS_PROOF,
+  DOC_TYPES.COMM_ADDRESS_PROOF,
+  DOC_TYPES.COMM_ADDRESS_PROOF_2,
+]);
+// Shown when an address-proof document was read but carries no address (a passport's front page).
+// The translated wording comes from ocrMessages.js's ADDRESS_NOT_FOUND template.
+const ADDRESS_NOT_FOUND_MESSAGE =
+  'We could not find an address in this document. Upload the page that shows your address, or choose another address proof.';
 
 // App_Accounts.BookId - IPRS's own dbo.GetStateBookId SQL function (confirmed live on mraai_uat)
 // already encodes the real zone/category logic, including a quirk that isn't derivable from data
@@ -760,6 +774,17 @@ async function runOcr(registrationId, docType, documentUrl, addressSlot) {
     // verifies its own AccountName against its bank document.
     const holderName = account?.AccountName?.trim() || undefined;
     const extracted = normalizeExtracted(docType, await ocrProvider.extract({ docType, documentUrl, panHolderType, holderName, registrationId }));
+    // An address proof is only worth accepting if it shows an address. Without this, a passport's
+    // front page passed: nothing was saved as the address, and the card simply left the line out.
+    if (ADDRESS_COLUMN_BY_SLOT[addressSlot] && !String(extracted?.address ?? '').trim()) {
+      logger.warn({ registrationId, docType, addressSlot }, 'Address proof has no address, rejected');
+      return {
+        verified: false,
+        extracted: null,
+        failureReason: ADDRESS_NOT_FOUND_MESSAGE,
+        failureOcr: { code: 'ADDRESS_NOT_FOUND', expectedDocument: docType },
+      };
+    }
     return { verified: Boolean(extracted.isValid), extracted };
   } catch (err) {
     logger.warn(
@@ -864,6 +889,10 @@ async function persistExtracted(registrationId, docType, extracted, addressSlot)
       }
     }
   }
+
+  // Personal details come from identity documents only. An address proof may be someone else's,
+  // and a passport used as one replaced the member's PAN date of birth and set their gender.
+  if (ADDRESS_PROOF_SLOTS.has(addressSlot)) return;
 
   // Whichever doc type happens to extract these - PAN/Passport for dob, Aadhaar/Voter ID for
   // gender - opportunistically persisted the same way address is above.
