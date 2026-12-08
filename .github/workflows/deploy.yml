@@ -1,0 +1,89 @@
+# ──────────────────────────────────────────────────────────────
+# CI/CD — Deploy OnboardingAndQnA to Hostinger VPS
+# Triggers on push to the `language` branch.
+#
+# Layout on the VPS:
+#   host path       /opt/iprs-stack/files/home/ubuntu/mra_ai/OnboardingAndQnA
+#   container path  /home/ubuntu/mra_ai/OnboardingAndQnA   (same folder, mounted)
+#   container       iprs-iprs-node-1, pm2 process `onboarding-api`
+# ──────────────────────────────────────────────────────────────
+name: Deploy to Production
+
+on:
+  push:
+    branches: [language]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT || 22 }}
+          command_timeout: 12m
+          script: |
+            set -euo pipefail
+
+            HOST_APP=/opt/iprs-stack/files/home/ubuntu/mra_ai/OnboardingAndQnA
+            APP=/home/ubuntu/mra_ai/OnboardingAndQnA
+            C=iprs-iprs-node-1
+            PM2=onboarding-api
+            HEALTH=https://iprs.choira.io/api/health
+            # Repo is owned by uid 1000; git refuses to run as root without this.
+            G="git -c safe.directory=$HOST_APP"
+
+            cd "$HOST_APP"
+            PREV=$($G rev-parse HEAD)
+            LOCK_BEFORE=$(sha256sum package-lock.json | cut -d' ' -f1)
+
+            install_and_restart() {
+              # Full `npm ci` only when the lockfile changed: it deletes node_modules
+              # under the running process. Dev deps are kept because `prisma` (CLI) is one.
+              if [ "$1" != "$(sha256sum package-lock.json | cut -d' ' -f1)" ]; then
+                echo "▸ package-lock.json changed: npm ci"
+                docker exec -w "$APP" "$C" npm ci --no-audit --no-fund
+              fi
+              docker exec -w "$APP" "$C" npx --no-install prisma generate
+              chown -R 1000:1000 "$HOST_APP"
+              docker exec "$C" pm2 restart "$PM2" --update-env
+            }
+
+            healthy() {
+              for i in $(seq 1 10); do
+                sleep 3
+                [ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' "$HEALTH" || true)" = "200" ] && return 0
+              done
+              return 1
+            }
+
+            echo "▸ Updating code ($PREV -> origin/language)"
+            $G fetch origin language
+            $G reset --hard origin/language
+            echo "  now at $($G log --oneline -1)"
+
+            install_and_restart "$LOCK_BEFORE"
+
+            if healthy; then
+              echo "✓ Deployed $($G rev-parse --short HEAD), health check passed"
+              exit 0
+            fi
+
+            echo "✗ Health check failed, rolling back to $PREV"
+            docker exec "$C" pm2 logs "$PM2" --lines 40 --nostream || true
+            LOCK_NOW=$(sha256sum package-lock.json | cut -d' ' -f1)
+            $G reset --hard "$PREV"
+            install_and_restart "$LOCK_NOW"
+            healthy && echo "↺ Rolled back to $PREV, app healthy" || echo "‼ Rollback also unhealthy, check the server"
+            exit 1
