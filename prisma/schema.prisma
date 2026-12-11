@@ -553,3 +553,25 @@ model AppAccountsESign {
   @@map("App_Accounts_ESign")
 }
 
+/// emSigner signing attempts, in IPRS's own EmSignLog table (scripts/add-emsignlog-table.sql).
+model EmSignLog {
+  EmSignerLogId   BigInt  @id(map: "PK_EmSignLog") @default(autoincrement())
+  AccountCode     String  @db.NVarChar(50)
+  AccountID       BigInt
+  WorkflowId      String? @db.NVarChar(500)
+  DocumentId      String? @db.NVarChar(500)
+  SignerName      String? @db.NVarChar(500)
+  SignerEmailID   String? @db.NVarChar(50)
+  SigningURL      String? @db.NVarChar(1000)
+  Status          String? @db.NVarChar(50)
+  OriginalPdfPath String? @db.NVarChar(500)
+  SignedPdfPath   String? @db.NVarChar(500)
+  CreatedBy       String? @db.NVarChar(50)
+  CreatedDate     String? @db.NVarChar(50)
+  CompletedDate   String? @db.NVarChar(50)
+  ResponseJson    String? @db.NVarChar(Max)
+  SigningVersion  Int?
+
+  @@index([AccountID], map: "IX_EmSignLog_AccountID")
+}
+
