@@ -553,24 +553,3 @@ model AppAccountsESign {
   @@map("App_Accounts_ESign")
 }
 
-
-/// One row per DigiLocker attempt, or per "I'll upload myself" choice (see
-/// scripts/add-digilocker-table.sql). State/CodeVerifier are the OAuth state and PKCE verifier,
-/// CodeVerifier cleared once used. Status: INITIATED, COMPLETED, CANCELLED, FAILED, DECLINED.
-/// ResultJson holds the details read from the shared documents - never DigiLocker's token.
-model AppAccountsDigiLocker {
-  DigiLockerRowId BigInt    @id(map: "PK_App_Accounts_DigiLocker") @default(autoincrement())
-  AccountId       BigInt
-  State           String?   @db.NVarChar(100)
-  CodeVerifier    String?   @db.NVarChar(200)
-  Status          String    @db.NVarChar(20)
-  DigiLockerId    String?   @db.NVarChar(50)
-  Scope           String?   @db.NVarChar(1000)
-  ResultJson      String?   @db.NVarChar(Max)
-  CreateDate      DateTime  @default(now(), map: "DF_App_Accounts_DigiLocker_CreateDate") @db.DateTime
-  ModifedDate     DateTime? @db.DateTime
-  CompletedDate   DateTime? @db.DateTime
-
-  @@index([AccountId], map: "IX_App_Accounts_DigiLocker_AccountId")
-  @@map("App_Accounts_DigiLocker")
-}

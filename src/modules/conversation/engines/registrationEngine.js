@@ -81,16 +81,6 @@ import { isMotherTongueStep } from '../services/typebot/languageGate.js';
 import { languageLookupService } from '../../registration/services/languageLookup.service.js';
 import { conversationJournalService, REPLAY_STOP } from '../services/conversationJournal.service.js';
 import { matchVerifyStep, verifyValue, describeVerifyFailure, describeVerifyError } from '../services/typebot/verifyGate.js';
-import {
-  DIGILOCKER_CHOICE_INPUT,
-  DIGILOCKER_INTRO,
-  DIGILOCKER_STEP,
-  DIGILOCKER_TEXT,
-  DIGILOCKER_UPLOAD,
-  DIGILOCKER_USE,
-  digilockerStepFor,
-} from '../services/typebot/digilockerGate.js';
-import { digilockerService, DIGILOCKER_STATUS } from '../../digilocker/services/digilocker.service.js';
 
 // Only these fields are shown to the user for confirmation (per doc type,
 // in this order) - see "Document Verification API" for the real OCR
@@ -297,16 +287,6 @@ function buildOcrConfirmationMessages(docType, extracted) {
     textMessage('ocr-confirmation-intro', `We extracted the following ${docType} details:`),
     textMessage('ocr-confirmation-values', lines.join('\n')),
     textMessage('ocr-confirmation-prompt', 'Is this correct?'),
-  ];
-}
-
-// A document shared from DigiLocker: the same field list as the OCR card, but no "Is this correct?" -
-// the government department issued it, there is nothing for the member to correct.
-function buildDigiLockerMessages(documentType, extracted) {
-  const [, values] = buildOcrConfirmationMessages(documentType, extracted);
-  return [
-    textMessage('digilocker-document-intro', DIGILOCKER_INTRO[documentType] ?? 'We received this document from DigiLocker:'),
-    { ...values, id: 'digilocker-document-values' },
   ];
 }
 
@@ -568,15 +548,6 @@ async function offerResume(userId, carried = null) {
  * resumed chat is still correct without it, and a resume must not fail over a
  * cosmetic bubble.
  */
-function parseDigiLockerExtract(ocrExtract) {
-  try {
-    const extracted = JSON.parse(ocrExtract);
-    return extracted?.source === 'DIGILOCKER' && extracted.documentType ? extracted : null;
-  } catch {
-    return null;
-  }
-}
-
 async function withExtractedDetails(transcript, userId) {
   if (!Array.isArray(transcript) || !transcript.length) return transcript;
   const hasUpload = transcript.some((e) => e?.sender === 'user' && e.attachedFileUrls?.length);
@@ -595,17 +566,6 @@ async function withExtractedDetails(transcript, userId) {
   for (const entry of transcript) {
     const url = entry?.sender === 'user' ? entry.attachedFileUrls?.[0] : null;
     const doc = url ? byUrl.get(url) : null;
-    const digilockerExtract = doc?.OcrExtract ? parseDigiLockerExtract(doc.OcrExtract) : null;
-    if (digilockerExtract) {
-      // Shared from DigiLocker: no file to show unless IPRS keeps copies, and no "Is this correct?"
-      // exchange happened - just the details that were received.
-      const kept = buildDocumentUrl(doc);
-      out.push(kept
-        ? { ...entry, attachedFileUrls: [kept, ...entry.attachedFileUrls.slice(1)] }
-        : { ...entry, attachedFileUrls: [], answer: DIGILOCKER_TEXT.shared });
-      out.push(...buildDigiLockerMessages(digilockerExtract.documentType, digilockerExtract).map((m) => ({ sender: 'bot', ...m })));
-      continue;
-    }
     // Point the card at this API rather than at the bucket the document was
     // uploaded to. That bucket answers a plain GET but sends no
     // Access-Control-Allow-Origin, so pdf.js cannot read a resumed PDF and the
@@ -1061,7 +1021,7 @@ async function relocalizeCurrentStep({ userId, token, existing }) {
  * @param {{ userId: string, token: string, message?: string, attachedFileUrls?: string[], relocalize?: boolean }} input
  */
 export async function handle(args) {
-  const result = await withDigiLocker(args, await handleCore(args));
+  const result = await handleCore(args);
   // A stable, explicit signal for the frontend: "this input is the real payment button - call
   // POST /payment/initiate instead of relaying it as a chat message." Without this the frontend
   // would have to guess by matching Typebot's own block ids or button label text, which breaks
@@ -1074,84 +1034,11 @@ export async function handle(args) {
 // isPaymentStep, plus signRequired: on the payment step, once the fee is paid, the application still
 // has to be e-signed (esignGate.js) - the frontend shows the sign card instead of the payment button.
 // signProvider tells the card how the member signs (EMSIGNER = Aadhaar OTP, DOCUSIGN = NRI).
-// digilockerConnect: the member chose DigiLocker - the frontend shows the DigiLocker card, which
-// calls POST /digilocker/start and sends the browser there.
 async function withStepFlags(userId, result) {
   const paymentStep = isPaymentStep(result.input?.id);
   const signRequired = paymentStep ? await awaitingSignature(userId) : false;
   const signProvider = signRequired ? await signProviderFor(userId) : null;
-  return { ...result, isPaymentStep: paymentStep, signRequired, signProvider, digilockerConnect: Boolean(result.digilockerConnect) };
-}
-
-// After every turn: if the flow is now on a step DigiLocker can answer, offer it or answer it (see
-// digilockerGate.js). Answering runs the normal relay with the document, so the flow, the journal
-// and resume see exactly what an upload would have produced. Bounded, because each answer can land
-// on the next DigiLocker step (address proof type -> address proof file).
-async function withDigiLocker(args, result, depth = 0) {
-  if (!env.DIGILOCKER_ENABLED || depth > 4 || !result?.input || result.digilockerConnect) return result;
-  const step = digilockerStepFor(result.input);
-  if (!step) return result;
-
-  let state;
-  try {
-    state = await digilockerService.chatState(args.userId);
-  } catch (err) {
-    logger.warn({ userId: args.userId, err }, 'Could not read the DigiLocker state - carrying on without it');
-    return result;
-  }
-  if (!state.eligible) return result;
-
-  const prior = result.messages ?? [];
-  const completed = state.status === DIGILOCKER_STATUS.COMPLETED;
-  const drivingLicence = completed && state.documents.DRIVING_LICENCE?.extracted?.address ? state.documents.DRIVING_LICENCE : null;
-
-  if (step === DIGILOCKER_STEP.PAN_UPLOAD) {
-    if (completed) {
-      if (state.documents.PAN) return answerWithDigiLocker(args, result, depth, 'PAN', state.documents.PAN);
-      return { ...result, messages: [...prior, textMessage('digilocker-no-pan', DIGILOCKER_TEXT.noPan)] };
-    }
-    const session = typebotSessionStore.get(args.userId);
-    if (state.status === DIGILOCKER_STATUS.DECLINED || session?.digilockerDeclined) return result;
-
-    if (session) typebotSessionStore.set(args.userId, { ...session, pendingDigiLockerChoice: true });
-    const notice = state.status === DIGILOCKER_STATUS.CANCELLED ? [textMessage('digilocker-cancelled', DIGILOCKER_TEXT.cancelled)]
-      : state.status === DIGILOCKER_STATUS.FAILED ? [textMessage('digilocker-failed', DIGILOCKER_TEXT.failed)] : [];
-    return { ...result, messages: [...prior, ...notice, textMessage('digilocker-offer', DIGILOCKER_TEXT.offer)], input: DIGILOCKER_CHOICE_INPUT };
-  }
-
-  if (step === DIGILOCKER_STEP.ADDRESS_TYPE && drivingLicence) {
-    const label = (result.input.items ?? []).map((item) => item.content).find((c) => resolveAddressProofOcrType(c) === 'DRIVING_LICENCE');
-    if (!label) return result;
-    const next = await handleCore({ userId: args.userId, token: args.token, message: label });
-    const notice = textMessage('digilocker-dl-address', DIGILOCKER_TEXT.drivingLicenceAddress);
-    return withDigiLocker(args, { ...next, messages: [...prior, notice, ...(next.messages ?? [])] }, depth + 1);
-  }
-
-  if (step === DIGILOCKER_STEP.ADDRESS_UPLOAD && drivingLicence
-    && typebotSessionStore.get(args.userId)?.addressProofOcrType === 'DRIVING_LICENCE') {
-    return answerWithDigiLocker(args, result, depth, 'PERMANENT_ADDRESS_PROOF', drivingLicence);
-  }
-
-  return result;
-}
-
-async function answerWithDigiLocker(args, result, depth, docType, document) {
-  const prior = result.messages ?? [];
-  const documentUrl = document.fileUrl ?? `digilocker://${document.uri}`;
-  try {
-    await registrationService.saveDigiLockerDocument(args.userId, {
-      docType,
-      ocrDocType: document.extracted.documentType,
-      extracted: document.extracted,
-      documentUrl,
-    });
-  } catch (err) {
-    logger.error({ userId: args.userId, docType, err }, 'Could not save a DigiLocker document - asking for an upload');
-    return { ...result, messages: [...prior, textMessage('digilocker-save-failed', DIGILOCKER_TEXT.saveFailed)] };
-  }
-  const next = await handleCore({ userId: args.userId, token: args.token, attachedFileUrls: [documentUrl] });
-  const card = buildDigiLockerMessages(document.extracted.documentType, document.extracted);
-  return withDigiLocker(args, { ...next, messages: [...prior, ...card, ...(next.messages ?? [])] }, depth + 1);
+  return { ...result, isPaymentStep: paymentStep, signRequired, signProvider };
 }
 
 async function handleCore({ userId, token, message, attachedFileUrls, relocalize }) {
@@ -1239,34 +1126,6 @@ async function handleCore({ userId, token, message, attachedFileUrls, relocalize
       if (await isApplicationConfirmed(userId)) return resumeFromJournal({ userId, token, carried });
       return offer;
     }
-  }
-
-  // "Verify with DigiLocker" or "Upload documents myself" (see digilockerGate.js). The flow is still
-  // on the PAN upload question underneath, so neither answer goes to it.
-  if (existing?.pendingDigiLockerChoice && message !== undefined) {
-    const base = { sessionId: existing.sessionId, input: existing.input, ...carryAddressProof(existing) };
-    const progress = resolveProgress(existing.input?.id);
-    if (sameAnswer(message, DIGILOCKER_UPLOAD)) {
-      try {
-        await digilockerService.recordDeclined(userId);
-      } catch (err) {
-        logger.warn({ userId, err }, 'Could not record the DigiLocker choice, continuing');
-      }
-      // Also held on the session, so a failed write above cannot bring the offer straight back.
-      typebotSessionStore.set(userId, { ...base, digilockerDeclined: true });
-      return { sessionEnded: false, messages: [textMessage('digilocker-upload-chosen', DIGILOCKER_TEXT.uploadChosen)], input: existing.input, progress };
-    }
-    typebotSessionStore.set(userId, { ...base, pendingDigiLockerChoice: true });
-    if (sameAnswer(message, DIGILOCKER_USE)) {
-      return {
-        sessionEnded: false,
-        messages: [textMessage('digilocker-connect', DIGILOCKER_TEXT.connect)],
-        input: DIGILOCKER_CHOICE_INPUT,
-        digilockerConnect: true,
-        progress,
-      };
-    }
-    return { sessionEnded: false, messages: [textMessage('digilocker-choose', DIGILOCKER_TEXT.choose)], input: DIGILOCKER_CHOICE_INPUT, progress };
   }
 
   // Resolve a pending OCR-confirmation before doing anything else - the
@@ -2130,31 +1989,15 @@ async function handleCore({ userId, token, message, attachedFileUrls, relocalize
  * @param {{ userId: string, token: string, file: { originalname: string, mimetype: string, size: number, buffer: Buffer } }} input
  */
 export async function handleUpload(args) {
-  // An uploaded PAN can be followed straight by the address proof DigiLocker already gave.
-  const result = await withDigiLocker(args, await handleUploadCore(args));
+  const result = await handleUploadCore(args);
   // Same stable contract as handle() - see its comment. A file upload never itself lands on the
   // payment button, but keeping the field present on every response (rather than only from
   // handle()) means the frontend never has to special-case which endpoint it called.
   return withStepFlags(args.userId, result);
 }
 
-// Sessions live in memory, so a backend restart loses them while the member is looking at an upload
-// box. Rebuild it from the journal the way a page reload would, so the file lands on the step they
-// are on instead of failing with "no active file-upload step".
-async function restoreLostSession(userId, token) {
-  try {
-    if ((await conversationJournalService.countTurns(userId)) === 0) return null;
-    await resumeFromJournal({ userId, token });
-  } catch (err) {
-    logger.warn({ userId, err }, 'Could not rebuild a lost conversation session from the journal');
-    return null;
-  }
-  logger.info({ userId }, 'Rebuilt a lost conversation session from the journal for an upload');
-  return typebotSessionStore.get(userId) ?? null;
-}
-
 async function handleUploadCore({ userId, token, file }) {
-  const session = typebotSessionStore.get(userId) ?? (await restoreLostSession(userId, token));
+  const session = typebotSessionStore.get(userId);
   if (!session?.input || session.input.type !== 'file input') {
     throw badRequestError('No active file-upload step in the conversation');
   }
