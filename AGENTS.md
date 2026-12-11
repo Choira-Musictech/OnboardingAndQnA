@@ -889,11 +889,26 @@ With `ESIGN_ENABLED=true` the end of the chat is **review → payment → e-sign
 complete**. Indian members (I / C) sign with eMudhra Aadhaar eSign, NRI members (NI / NC) with
 DocuSign (`esign/services/esignPolicy.js`). With it off, payment completes the registration as before.
 
+- **Where attempts are stored.** emSigner attempts go in `EmSignLog`, which has the same name,
+  columns and values as IPRS's own table (`scripts/add-emsignlog-table.sql`):
+  - Status `Pending` / `Completed` / emSigner's own word (`Recalled`, `Expired`, …), or `Failed`;
+  - dates are India-time text;
+  - `SigningVersion` is 1 once signed;
+  - there is no ModifiedDate.
+
+  DocuSign attempts, and emSigner attempts made before EmSignLog was used, stay in
+  `App_Accounts_ESign`. `esign/repositories/emSignLog.mapper.js` turns EmSignLog rows into the
+  `App_Accounts_ESign` shape and INITIATED / COMPLETED / FAILED. It marks those records `Store: 'EmSignLog'`,
+  so `updateSigning(record, data)` writes back to the same table.
+- **The return URL names the table:** `?emsignlog=<id>` for EmSignLog, `?esign=<id>` for
+  `App_Accounts_ESign`. Older emSigner links still carry `?esign=`, and an EmSignLog id must never be
+  looked up in the other table.
+
 - **Payment does not wait for a signature.** `initiatePayment()` has no e-sign check.
 - **Signing waits for payment.** `esign.service.start()` throws 403 `PAYMENT_REQUIRED` before a
   SUCCESS payment exists, so no provider workflow (or credit) is spent on an unpaid member.
 - **`complete()` waits for the signature.** `registration.service.js` adds `'signature'` to `missing`
-  when `esignPolicy.isRequiredFor(account)` and there is no COMPLETED `App_Accounts_ESign` row. It
+  when `esignPolicy.isRequiredFor(account)` and there is no completed attempt in `EmSignLog` or `App_Accounts_ESign`. It
   uses `esignPolicy` and `esignRepository`, not `esign.service`, because esign.service → PDF builder
   → applicationData → registration.service would be circular.
   - So the PayU callback's `complete()` refuses with `missing: ['signature']`. That is logged at

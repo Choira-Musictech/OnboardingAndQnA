@@ -4,7 +4,7 @@
 import { env } from '../../../config/env.js';
 import { ok } from '../../../shared/response.js';
 import { applicationPdfService } from '../services/applicationPdf.service.js';
-import { esignService } from '../services/esign.service.js';
+import { EMSIGNLOG_STORE, esignService, RETURN_PARAMS } from '../services/esign.service.js';
 
 // The member's own application form, exactly as it will be sent for signing.
 export const preview = async (req, res, next) => {
@@ -42,8 +42,12 @@ export const status = async (req, res, next) => {
 // frontend's result page, which reads the real status from GET /esign/status.
 export const providerReturn = async (req, res, next) => {
   try {
-    const eSignId = req.query.esign ?? req.body?.esign;
-    const result = await esignService.handleProviderReturn(eSignId);
+    // ?emsignlog=<id> is an emSigner row in EmSignLog; ?esign=<id> a row in App_Accounts_ESign.
+    const logId = req.query[RETURN_PARAMS.EMSIGNLOG] ?? req.body?.[RETURN_PARAMS.EMSIGNLOG];
+    const result =
+      logId != null
+        ? await esignService.handleProviderReturn(logId, EMSIGNLOG_STORE)
+        : await esignService.handleProviderReturn(req.query[RETURN_PARAMS.ESIGN] ?? req.body?.[RETURN_PARAMS.ESIGN]);
     const target = new URL(env.ESIGN_RESULT_URL);
     target.searchParams.set('status', result);
     return res.redirect(302, target.toString());

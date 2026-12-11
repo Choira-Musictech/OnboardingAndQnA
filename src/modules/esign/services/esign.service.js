@@ -4,8 +4,9 @@
 // Who signs with what: see esignPolicy.js (Indian members eMudhra Aadhaar eSign, NRI DocuSign).
 //
 // Rules this service keeps (from IPRS's integration guide):
-//   - The App_Accounts_ESign row exists BEFORE the member is sent to the provider, and the return
-//     URL carries that row's id - a return is only ever matched to a row we created.
+//   - The signing row exists BEFORE the member is sent to the provider, and the return URL carries
+//     that row's id - a return is only ever matched to a row we created. emSigner rows are in IPRS's
+//     EmSignLog (?emsignlog=<id>), DocuSign rows in App_Accounts_ESign (?esign=<id>).
 //   - A return is never trusted as proof. The provider is asked for the workflow status, and only
 //     "Completed" downloads the signed PDF and marks the row COMPLETED.
 //   - The member signs after paying. The registration completes only once there is a COMPLETED
@@ -22,7 +23,8 @@ import { registrationService } from '../../registration/services/registration.se
 import { paymentRepository } from '../../payment/repositories/payment.repository.js';
 import { conversationJournalService } from '../../conversation/services/conversationJournal.service.js';
 import { typebotSessionStore } from '../../conversation/services/typebot/typebotSessionStore.js';
-import { esignRepository } from '../repositories/esign.repository.js';
+import { EMSIGNLOG_STORE, esignRepository } from '../repositories/esign.repository.js';
+import { accountCodeFor } from '../repositories/emSignLog.mapper.js';
 import { SIGNATURE_BOX } from '../templates/applicationForm.js';
 import { applicationPdfService } from './applicationPdf.service.js';
 import { SIGNED_APPLICATION_DOCUMENT } from './applicationData.service.js';
@@ -31,7 +33,7 @@ import { emSignerClient } from './emsigner.client.js';
 import { DECLARATION_BOX, signatureBoxesFor } from './signaturePlacement.js';
 import { ESIGN_PROVIDERS, esignPolicy } from './esignPolicy.js';
 
-export { ESIGN_PROVIDERS };
+export { ESIGN_PROVIDERS, EMSIGNLOG_STORE };
 export const ESIGN_STATUS = Object.freeze({ INITIATED: 'INITIATED', COMPLETED: 'COMPLETED', FAILED: 'FAILED' });
 
 // Provider statuses that mean the member can no longer sign this workflow / envelope
@@ -96,6 +98,16 @@ async function savePdf(accountId, fileName, pdf) {
   return relative.split(path.sep).join('/');
 }
 
+// emSigner's signed form is named as IPRS's own app names it:
+// EmSigner_ApplicationForm_<AccountCode>_<AccountId>_<SigningVersion>.pdf, the version being 1 (a member
+// signs once). DocuSign keeps our own name.
+function signedPdfName(row, account) {
+  if (row.Provider === ESIGN_PROVIDERS.EMSIGNER) {
+    return `EmSigner_ApplicationForm_${accountCodeFor(account?.AccountCode, row.AccountId)}_${row.AccountId}_1.pdf`;
+  }
+  return `application-${row.ESignId}-signed.pdf`;
+}
+
 // The declaration box and the Work Notification page's box, like DocuSign's two tabs. If the second
 // cannot be located, the member still signs the declaration rather than not at all.
 async function emSignerBoxes(pdf, userId) {
@@ -109,13 +121,18 @@ async function emSignerBoxes(pdf, userId) {
   }
 }
 
-function returnUrlFor(eSignId, provider) {
+// The query parameter names the table the id belongs to, so an EmSignLog id is never looked up in
+// App_Accounts_ESign (links handed out before EmSignLog still carry ?esign=).
+export const RETURN_PARAMS = Object.freeze({ EMSIGNLOG: 'emsignlog', ESIGN: 'esign' });
+
+function returnUrlFor(signing, provider) {
   const base = provider === ESIGN_PROVIDERS.DOCUSIGN ? env.DOCUSIGN_RETURN_URL : env.EMSIGNER_RETURN_URL;
   if (!base) {
     throw appError('E-signing return URL is not configured', { statusCode: 503, errorCode: 'ESIGN_NOT_CONFIGURED' });
   }
   const url = new URL(base);
-  url.searchParams.set('esign', String(eSignId));
+  const param = signing.Store === EMSIGNLOG_STORE ? RETURN_PARAMS.EMSIGNLOG : RETURN_PARAMS.ESIGN;
+  url.searchParams.set(param, String(signing.ESignId));
   return url.toString();
 }
 
@@ -156,7 +173,7 @@ async function start(userId, { ip } = {}) {
   // DocuSign shows this name on the signature; it must match between the envelope and every link.
   const signerName = String(account.AccountName ?? '').trim() || signerEmail;
 
-  let latest = await esignRepository.findLatestSigning(userId);
+  let latest = await esignRepository.findLatestSigning(userId, provider);
 
   if (provider === ESIGN_PROVIDERS.DOCUSIGN && latest?.Provider === provider && latest.Status === ESIGN_STATUS.INITIATED && latest.ProviderRefId) {
     // An envelope is already out: ask where it stands, and if it is still open hand the member a fresh
@@ -169,7 +186,7 @@ async function start(userId, { ip } = {}) {
         signerEmail,
         signerName,
         clientUserId: String(userId),
-        returnUrl: returnUrlFor(latest.ESignId, provider),
+        returnUrl: returnUrlFor(latest, provider),
       });
       return { status: ESIGN_STATUS.INITIATED, signingUrl };
     }
@@ -186,14 +203,19 @@ async function start(userId, { ip } = {}) {
     return { status: ESIGN_STATUS.INITIATED, signingUrl: latest.SigningUrl };
   }
 
-  const row = await esignRepository.createSigning({ accountId: userId, provider, status: ESIGN_STATUS.INITIATED });
+  const row = await esignRepository.createSigning({
+    accountId: userId,
+    provider,
+    status: ESIGN_STATUS.INITIATED,
+    signer: { accountCode: account.AccountCode, name: signerName, email: signerEmail },
+  });
   const eSignId = String(row.ESignId);
 
   try {
     const { pdf, data } = await applicationPdfService.generate(userId, { ip, guid: crypto.randomUUID() });
     const unsignedPdfPath = await savePdf(userId, `application-${eSignId}.pdf`, pdf);
 
-    const returnUrl = returnUrlFor(eSignId, provider);
+    const returnUrl = returnUrlFor(row, provider);
     const name = `IPRS Application ${data.applicationNo}`;
     const documentName = `IPRS-Application-${data.applicationNo}.pdf`;
     const started =
@@ -218,7 +240,7 @@ async function start(userId, { ip } = {}) {
             signatureBoxes: await emSignerBoxes(pdf, userId),
           });
 
-    await esignRepository.updateSigning(eSignId, {
+    await esignRepository.updateSigning(row, {
       ProviderRefId: started.workflowId,
       DocumentId: started.documentId,
       // Only eMudhra's link is reused later. DocuSign's is one-time, a new one is made each time, and it
@@ -231,7 +253,7 @@ async function start(userId, { ip } = {}) {
     return { status: ESIGN_STATUS.INITIATED, signingUrl: started.url };
   } catch (err) {
     await esignRepository
-      .updateSigning(eSignId, { Status: ESIGN_STATUS.FAILED, ResponseJson: JSON.stringify({ error: err.message }) })
+      .updateSigning(row, { Status: ESIGN_STATUS.FAILED, ResponseJson: JSON.stringify({ error: err.message }) })
       .catch(() => {});
     throw err;
   }
@@ -249,8 +271,8 @@ async function refresh(row) {
 
   if (normalized === 'completed') {
     const signed = await client.downloadSignedPdf(row.ProviderRefId);
-    const signedPdfPath = await savePdf(row.AccountId, `application-${row.ESignId}-signed.pdf`, signed);
     const account = await registrationRepository.findByAccountId(row.AccountId);
+    const signedPdfPath = await savePdf(row.AccountId, signedPdfName(row, account), signed);
     await registrationRepository.upsertDocument({
       accountId: row.AccountId,
       caption: SIGNED_APPLICATION_DOCUMENT,
@@ -259,7 +281,7 @@ async function refresh(row) {
       createdBy: account?.AccountName?.trim() || null,
     });
     logger.info({ accountId: String(row.AccountId), eSignId: String(row.ESignId) }, 'E-signing completed');
-    const completed = await esignRepository.updateSigning(row.ESignId, {
+    const completed = await esignRepository.updateSigning(row, {
       Status: ESIGN_STATUS.COMPLETED,
       SignedPdfPath: signedPdfPath,
       CompletedDate: new Date(),
@@ -270,19 +292,20 @@ async function refresh(row) {
   }
 
   if (DEAD_STATUSES.includes(normalized)) {
-    return esignRepository.updateSigning(row.ESignId, { Status: ESIGN_STATUS.FAILED, ResponseJson: JSON.stringify(raw) });
+    // EmSignLog keeps emSigner's own word for it ('Recalled', 'Expired'...), as IPRS's app does.
+    return esignRepository.updateSigning(row, { Status: ESIGN_STATUS.FAILED, ProviderStatus: status, ResponseJson: JSON.stringify(raw) });
   }
   return row;
 }
 
 /**
- * emSigner sent the member's browser back. `eSignId` comes from the return URL we gave it; the
- * status is always re-checked with emSigner.
+ * The provider sent the member's browser back. The id comes from the return URL we gave it, and
+ * `store` says which table it is in (see RETURN_PARAMS); the status is always re-checked with the provider.
  * @returns {Promise<string>} the row's status after the check (or 'UNKNOWN')
  */
-async function handleProviderReturn(eSignId) {
+async function handleProviderReturn(eSignId, store = null) {
   if (!/^\d+$/.test(String(eSignId ?? ''))) return 'UNKNOWN';
-  const row = await esignRepository.findSigningById(eSignId);
+  const row = await esignRepository.findSigningById(eSignId, store);
   if (!row) return 'UNKNOWN';
   try {
     return (await refresh(row)).Status;
@@ -302,7 +325,7 @@ async function getStatus(userId) {
   const completed = await esignRepository.findCompletedSigning(userId);
   if (completed) return toPublic(completed, required);
 
-  let row = await esignRepository.findLatestSigning(userId);
+  let row = await esignRepository.findLatestSigning(userId, providerFor(account));
   if (row?.Status === ESIGN_STATUS.INITIATED) {
     try {
       row = await refresh(row);

@@ -17,7 +17,7 @@ process.env.DOCUSIGN_RETURN_URL = 'https://backend.example/esign/docusign/return
 process.env.ESIGN_STORAGE_DIR = STORAGE;
 
 const { EmSignerClient } = await import('../src/modules/esign/services/emsigner.client.js');
-const { esignService, esignProviders } = await import('../src/modules/esign/services/esign.service.js');
+const { esignService, esignProviders, EMSIGNLOG_STORE } = await import('../src/modules/esign/services/esign.service.js');
 const { esignRepository } = await import('../src/modules/esign/repositories/esign.repository.js');
 const { applicationPdfService } = await import('../src/modules/esign/services/applicationPdf.service.js');
 const { registrationRepository } = await import('../src/modules/registration/repositories/registration.repository.js');
@@ -140,7 +140,7 @@ let completions;
 let clearedJournals;
 
 beforeEach(() => {
-  account = { AccountId: 20490n, AccountRegType: 'I', AccountEmail: 'member@example.com', AccountName: 'Test Member' };
+  account = { AccountId: 20490n, AccountCode: 'c-20490', AccountRegType: 'I', AccountEmail: 'member@example.com', AccountName: 'Test Member' };
   rows = [];
   savedDocuments = [];
   completions = [];
@@ -196,18 +196,22 @@ beforeEach(() => {
   };
   applicationPdfService.generate = async () => ({ pdf: Buffer.from('%PDF form'), data: { applicationNo: '20490' } });
 
-  esignRepository.createSigning = async ({ accountId, provider: name, status }) => {
-    const row = { ESignId: BigInt(rows.length + 1), AccountId: BigInt(accountId), Provider: name, Status: status, CreateDate: new Date() };
+  // Same contract as the real repository: emSigner rows come from EmSignLog (Store set), DocuSign's from
+  // App_Accounts_ESign, and an id only matches a row of the table it was asked for.
+  esignRepository.createSigning = async ({ accountId, provider: name, status, signer }) => {
+    const row = { ESignId: BigInt(rows.length + 1), AccountId: BigInt(accountId), Provider: name, Status: status, CreateDate: new Date(), signer };
+    if (name === 'EMSIGNER') row.Store = EMSIGNLOG_STORE;
     rows.push(row);
     return row;
   };
-  esignRepository.updateSigning = async (id, data) => {
-    const row = rows.find((r) => r.ESignId === BigInt(id));
+  esignRepository.updateSigning = async (signing, data) => {
+    const row = rows.find((r) => r.ESignId === BigInt(signing.ESignId) && r.Store === signing.Store);
     Object.assign(row, data);
     return row;
   };
-  esignRepository.findSigningById = async (id) => rows.find((r) => r.ESignId === BigInt(id)) ?? null;
-  esignRepository.findLatestSigning = async () => rows.at(-1) ?? null;
+  esignRepository.findSigningById = async (id, store = null) =>
+    rows.find((r) => r.ESignId === BigInt(id) && (r.Store ?? null) === (store === EMSIGNLOG_STORE ? EMSIGNLOG_STORE : null)) ?? null;
+  esignRepository.findLatestSigning = async (_accountId, name) => rows.filter((r) => r.Provider === name).at(-1) ?? null;
   esignRepository.findCompletedSigning = async () => rows.filter((r) => r.Status === 'COMPLETED').at(-1) ?? null;
   esignRepository.hasCompletedSigning = async () => rows.some((r) => r.Status === 'COMPLETED');
 });
@@ -219,8 +223,10 @@ test('starting a signing records it first, then sends the member to emSigner wit
   assert.equal(rows.length, 1);
   assert.equal(rows[0].ProviderRefId, '71151');
   assert.equal(rows[0].Provider, 'EMSIGNER');
-  assert.equal(provider.started[0].redirectUrl, 'https://backend.example/esign/emsigner/return?esign=1');
+  assert.equal(provider.started[0].redirectUrl, 'https://backend.example/esign/emsigner/return?emsignlog=1');
   assert.equal(provider.started[0].signerEmail, 'member@example.com');
+  assert.equal(rows[0].Store, EMSIGNLOG_STORE, 'an emSigner attempt is kept in EmSignLog');
+  assert.deepEqual(rows[0].signer, { accountCode: 'c-20490', name: 'Test Member', email: 'member@example.com' });
   // The stubbed PDF has no readable anchors, so only the fixed declaration box is sent.
   assert.deepEqual(provider.started[0].signatureBoxes.map((box) => box.page), [3]);
   assert.ok(fs.existsSync(path.resolve(rows[0].UnsignedPdfPath)), 'the unsigned form is kept');
@@ -285,6 +291,7 @@ test('the DocuSign return is checked with DocuSign: completed saves the signed f
   docuSign.status = 'completed';
   assert.equal(await esignService.handleProviderReturn('1'), 'COMPLETED');
   assert.ok(fs.readFileSync(path.resolve(rows[0].SignedPdfPath)).toString().startsWith('%PDF docusign signed'));
+  assert.equal(path.basename(rows[0].SignedPdfPath), 'application-1-signed.pdf', 'DocuSign keeps its own name');
   assert.equal(savedDocuments[0].caption, 'SIGNED_APPLICATION');
 
   rows = [];
@@ -308,23 +315,35 @@ test('a provider failure marks the attempt FAILED and is reported', async () => 
 test('the return is checked with emSigner: pending stays open, completed saves the signed form', async () => {
   await esignService.start('20490');
 
-  assert.equal(await esignService.handleProviderReturn('999'), 'UNKNOWN', 'a return we did not create is ignored');
-  assert.equal(await esignService.handleProviderReturn('abc'), 'UNKNOWN');
-  assert.equal(await esignService.handleProviderReturn('1'), 'INITIATED', 'still pending at emSigner');
+  assert.equal(await esignService.handleProviderReturn('999', EMSIGNLOG_STORE), 'UNKNOWN', 'a return we did not create is ignored');
+  assert.equal(await esignService.handleProviderReturn('abc', EMSIGNLOG_STORE), 'UNKNOWN');
+  assert.equal(await esignService.handleProviderReturn('1'), 'UNKNOWN', 'an EmSignLog id is not looked up in App_Accounts_ESign');
+  assert.equal(await esignService.handleProviderReturn('1', EMSIGNLOG_STORE), 'INITIATED', 'still pending at emSigner');
 
   provider.status = 'Completed';
-  assert.equal(await esignService.handleProviderReturn('1'), 'COMPLETED');
+  assert.equal(await esignService.handleProviderReturn('1', EMSIGNLOG_STORE), 'COMPLETED');
   assert.ok(fs.readFileSync(path.resolve(rows[0].SignedPdfPath)).toString().startsWith('%PDF signed'));
   assert.equal(savedDocuments[0].caption, 'SIGNED_APPLICATION');
+  // Named as IPRS's own app names an emSigner-signed form.
+  assert.equal(path.basename(rows[0].SignedPdfPath), 'EmSigner_ApplicationForm_C-20490_20490_1.pdf');
+  assert.equal(savedDocuments[0].docFileName, 'EmSigner_ApplicationForm_C-20490_20490_1.pdf');
   assert.equal(await esignService.isSigned('20490'), true);
   // The signature was the last step: the registration completes and the chat's journal goes.
   assert.deepEqual(completions, ['20490']);
   assert.deepEqual(clearedJournals, ['20490']);
 });
 
+test('the emSigner-signed form name falls back to C-<AccountId> when the account has no AccountCode', async () => {
+  account.AccountCode = null;
+  await esignService.start('20490');
+  provider.status = 'Completed';
+  assert.equal(await esignService.handleProviderReturn('1', EMSIGNLOG_STORE), 'COMPLETED');
+  assert.equal(path.basename(rows[0].SignedPdfPath), 'EmSigner_ApplicationForm_C-20490_20490_1.pdf');
+});
+
 test('a still-pending signing does not complete the registration', async () => {
   await esignService.start('20490');
-  assert.equal(await esignService.handleProviderReturn('1'), 'INITIATED');
+  assert.equal(await esignService.handleProviderReturn('1', EMSIGNLOG_STORE), 'INITIATED');
   assert.deepEqual(completions, []);
 });
 
@@ -339,7 +358,7 @@ test('signing that cannot complete the registration yet is still saved, and the 
   await esignService.start('20490');
   provider.status = 'Completed';
 
-  assert.equal(await esignService.handleProviderReturn('1'), 'COMPLETED');
+  assert.equal(await esignService.handleProviderReturn('1', EMSIGNLOG_STORE), 'COMPLETED');
   assert.equal(rows[0].Status, 'COMPLETED');
   assert.deepEqual(clearedJournals, []);
   assert.ok(typebotSessionStore.get('20490'), 'the chat session is kept');
@@ -349,7 +368,8 @@ test('signing that cannot complete the registration yet is still saved, and the 
 test('an expired workflow becomes FAILED so the member can start again', async () => {
   await esignService.start('20490');
   provider.status = 'Expired';
-  assert.equal(await esignService.handleProviderReturn('1'), 'FAILED');
+  assert.equal(await esignService.handleProviderReturn('1', EMSIGNLOG_STORE), 'FAILED');
+  assert.equal(rows[0].ProviderStatus, 'Expired', "emSigner's own word is passed on for EmSignLog");
 
   provider.status = 'Pending';
   await esignService.start('20490');
