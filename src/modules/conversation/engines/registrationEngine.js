@@ -1996,8 +1996,23 @@ export async function handleUpload(args) {
   return withStepFlags(args.userId, result);
 }
 
+// Sessions live in memory, so a backend restart loses them while the member is looking at an upload
+// box. Rebuild it from the journal the way a page reload would, so the file lands on the step they
+// are on instead of failing with "no active file-upload step".
+async function restoreLostSession(userId, token) {
+  try {
+    if ((await conversationJournalService.countTurns(userId)) === 0) return null;
+    await resumeFromJournal({ userId, token });
+  } catch (err) {
+    logger.warn({ userId, err }, 'Could not rebuild a lost conversation session from the journal');
+    return null;
+  }
+  logger.info({ userId }, 'Rebuilt a lost conversation session from the journal for an upload');
+  return typebotSessionStore.get(userId) ?? null;
+}
+
 async function handleUploadCore({ userId, token, file }) {
-  const session = typebotSessionStore.get(userId);
+  const session = typebotSessionStore.get(userId) ?? (await restoreLostSession(userId, token));
   if (!session?.input || session.input.type !== 'file input') {
     throw badRequestError('No active file-upload step in the conversation');
   }
