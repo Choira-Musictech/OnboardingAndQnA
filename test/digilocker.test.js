@@ -26,7 +26,8 @@ const { digilockerRepository } = await import('../src/modules/digilocker/reposit
 const { userRepository } = await import('../src/modules/user/repositories/user.repository.js');
 const { typebotClient } = await import('../src/modules/conversation/services/typebot/typebotClient.js');
 const { typebotSessionStore } = await import('../src/modules/conversation/services/typebot/typebotSessionStore.js');
-const { conversationJournalService } = await import('../src/modules/conversation/services/conversationJournal.service.js');
+const { conversationJournalService, REPLAY_STOP } = await import('../src/modules/conversation/services/conversationJournal.service.js');
+const { workLinkService } = await import('../src/modules/work/services/workLink.service.js');
 const { registrationService } = await import('../src/modules/registration/services/registration.service.js');
 const { handle } = await import('../src/modules/conversation/engines/registrationEngine.js');
 
@@ -58,6 +59,25 @@ test('a pincode already written in an address line is not repeated at the end', 
   const noPinAttr = readDrivingLicence(xml('line1="HANUMAN CHAWL" line2="KANDIVALI EAST 400101" district="MH" state="400101"'));
   assert.equal(noPinAttr.address, 'HANUMAN CHAWL, KANDIVALI EAST 400101, MH');
   assert.equal(noPinAttr.pincode, '400101');
+});
+
+test('a licence whose Person address is empty still gives the address from elsewhere in IssuedTo', () => {
+  const xml = (issuedTo) => `<Certificate type="DRVLC" number="KA01 20200001234"><IssuedBy><Organization name="RTO"><Address line1="RTO OFFICE" pin="560001"/></Organization></IssuedBy><IssuedTo>${issuedTo}</IssuedTo></Certificate>`;
+
+  // Empty <Person><Address>, the permanent address on a second element: never the issuer's own address.
+  const second = readDrivingLicence(xml(
+    '<Person name="A"><Address type="present" line1="" pin=""/></Person><Address type="present" line1="2 MG ROAD" pin="560002"/><Address type="permanent" line1="1 HILL ROAD" vtc="MYSURU" pin="570001"/>',
+  ));
+  assert.equal(second.address, '1 HILL ROAD, MYSURU, 570001');
+  assert.equal(second.pincode, '570001');
+
+  // Only the Person's own address attribute.
+  const inline = readDrivingLicence(xml('<Person name="A" address="12 LAKE VIEW, PUNE 411001"><Address line1=""/></Person>'));
+  assert.equal(inline.address, '12 LAKE VIEW, PUNE 411001');
+  assert.equal(inline.pincode, '411001');
+
+  // Nothing anywhere: no address.
+  assert.equal(readDrivingLicence(xml('<Person name="A"><Address line1=""/></Person>')).address, undefined);
 });
 
 test('dates in every DigiLocker spelling come out as DD/MM/YYYY', () => {
@@ -279,6 +299,71 @@ test('a DigiLocker without a driving licence leaves the address proof to the mem
   const out = await handle({ userId: USER, token: 't', message: 'hello' });
   assert.equal(out.input.id, 'addr-type');
   assert.equal(saved.length, 1);
+  assert.ok(!out.messages.some((m) => m.id.startsWith('digilocker-dl-')), 'nothing to explain: no licence was shared');
+});
+
+const PAN_ONLY = { PAN: { uri: 'in.gov.pan-PANCR-ABCDE1234F', fileUrl: null, extracted: { ...readPan(STUB_PAN_XML), source: 'DIGILOCKER' } } };
+
+test('a driving licence DigiLocker could not read is explained at the address proof', async () => {
+  chatState = { eligible: true, status: DIGILOCKER_STATUS.COMPLETED, documents: PAN_ONLY, failed: ['DRVLC'] };
+  onStep(ASK);
+  const out = await handle({ userId: USER, token: 't', message: 'hello' });
+  assert.equal(out.input.id, 'addr-type', 'the member chooses the address proof as usual');
+  assert.ok(out.messages.some((m) => m.id === 'digilocker-dl-read-failed'));
+});
+
+test('a driving licence without an address is explained, and not used as the address proof', async () => {
+  const { address, pincode, ...noAddress } = readDrivingLicence(STUB_DL_XML);
+  chatState = {
+    eligible: true,
+    status: DIGILOCKER_STATUS.COMPLETED,
+    documents: { ...PAN_ONLY, DRIVING_LICENCE: { uri: 'in.gov.transport-DRVLC-1', fileUrl: null, extracted: { ...noAddress, source: 'DIGILOCKER' } } },
+  };
+  onStep(ASK);
+  const out = await handle({ userId: USER, token: 't', message: 'hello' });
+  assert.equal(out.input.id, 'addr-type');
+  assert.equal(saved.length, 1, 'only the PAN');
+  assert.ok(out.messages.some((m) => m.id === 'digilocker-dl-no-address'));
+});
+
+test('back from DigiLocker, the resumed conversation keeps its history after DigiLocker answers', async () => {
+  const original = {
+    loadJournal: conversationJournalService.loadJournal,
+    replayJournal: conversationJournalService.replayJournal,
+    startChat: typebotClient.startChat,
+    getWorkLinks: workLinkService.getWorkLinks,
+  };
+  const history = [
+    { sender: 'bot', id: 'h1', type: 'text', content: { type: 'richText', richText: [] } },
+    { sender: 'user', text: 'hello' },
+  ];
+  try {
+    conversationJournalService.loadJournal = async () => [{ blockId: 'ask', answer: 'hello' }];
+    conversationJournalService.replayJournal = async () => ({
+      response: { input: PAN_UPLOAD, messages: [] }, replayed: 1, askedInputs: [ASK], stop: REPLAY_STOP.COMPLETE, transcript: history,
+    });
+    typebotClient.startChat = async () => ({ sessionId: 's1', input: ASK, messages: [] });
+    workLinkService.getWorkLinks = async () => [];
+    chatState = {
+      eligible: true,
+      status: DIGILOCKER_STATUS.COMPLETED,
+      documents: {
+        ...PAN_ONLY,
+        DRIVING_LICENCE: { uri: 'in.gov.transport-DRVLC-1', fileUrl: null, extracted: { ...readDrivingLicence(STUB_DL_XML), source: 'DIGILOCKER' } },
+      },
+    };
+
+    // What the frontend sends after the return page: the answer to "continue or start over?".
+    typebotSessionStore.set(USER, { pendingResumeChoice: true });
+    const out = await handle({ userId: USER, token: 't', message: 'Continue where I left off' });
+
+    assert.equal(out.input.id, 'bank', 'DigiLocker answered the PAN and the address proof');
+    assert.deepEqual(out.history, history, 'the conversation so far is still drawn');
+  } finally {
+    Object.assign(conversationJournalService, { loadJournal: original.loadJournal, replayJournal: original.replayJournal });
+    typebotClient.startChat = original.startChat;
+    workLinkService.getWorkLinks = original.getWorkLinks;
+  }
 });
 
 test('members who cannot use DigiLocker see the upload as before', async () => {

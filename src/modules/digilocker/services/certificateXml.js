@@ -114,10 +114,36 @@ function addressOf(node) {
   return { address, pincode, state: clean(a.state) };
 }
 
+function findAll(node, name, out = []) {
+  for (const child of node?.children ?? []) {
+    if (child.name.toLowerCase() === name.toLowerCase()) out.push(child);
+    findAll(child, name, out);
+  }
+  return out;
+}
+
+// The holder's address. Issuers do not all fill <Person><Address> the same way: some leave its
+// attributes empty and put the address on another <Address> under <IssuedTo> (permanent first), or
+// only on the Person's own `address` attribute. The first one that gives an address wins.
+function holderAddressOf(issuedTo, person) {
+  const candidates = [...findAll(person, 'Address'), ...findAll(issuedTo, 'Address')];
+  const ordered = [
+    ...candidates.filter((n) => clean(n.attrs.type)?.toLowerCase() === 'permanent'),
+    ...candidates,
+  ];
+  for (const node of ordered) {
+    const address = addressOf(node);
+    if (address.address) return address;
+  }
+  const inline = clean(person?.attrs.address);
+  return inline ? addressOf({ attrs: { line1: inline } }) : {};
+}
+
 function holderOf(tree) {
   const certificate = find(tree, 'Certificate');
-  const person = find(find(tree, 'IssuedTo'), 'Person') ?? find(tree, 'Person');
-  return { certificate, person, address: addressOf(find(person, 'Address')) };
+  const issuedTo = find(tree, 'IssuedTo');
+  const person = find(issuedTo, 'Person') ?? find(tree, 'Person');
+  return { certificate, person, address: holderAddressOf(issuedTo, person) };
 }
 
 /** PAN card (doctype PANCR) -> { documentType: 'PAN', pan, name, dob, gender, isValid }. */

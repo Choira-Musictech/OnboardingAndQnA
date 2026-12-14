@@ -1124,7 +1124,16 @@ async function withDigiLocker(args, result, depth = 0) {
     if (!label) return result;
     const next = await handleCore({ userId: args.userId, token: args.token, message: label });
     const notice = textMessage('digilocker-dl-address', DIGILOCKER_TEXT.drivingLicenceAddress);
-    return withDigiLocker(args, { ...next, messages: [...prior, notice, ...(next.messages ?? [])] }, depth + 1);
+    return withDigiLocker(args, { ...next, ...keptHistory(result), messages: [...prior, notice, ...(next.messages ?? [])] }, depth + 1);
+  }
+
+  // DigiLocker was used but its driving licence cannot be the address proof: say why, rather than
+  // silently asking for an upload the member thinks they already shared.
+  if (step === DIGILOCKER_STEP.ADDRESS_TYPE && completed) {
+    const reason = drivingLicenceGap(state);
+    logger.info({ userId: args.userId, reason }, 'DigiLocker driving licence not used as the address proof');
+    const notice = DIGILOCKER_ADDRESS_NOTICE[reason];
+    if (notice) return { ...result, messages: [...prior, textMessage(notice.id, notice.text)] };
   }
 
   if (step === DIGILOCKER_STEP.ADDRESS_UPLOAD && drivingLicence
@@ -1151,8 +1160,27 @@ async function answerWithDigiLocker(args, result, depth, docType, document) {
   }
   const next = await handleCore({ userId: args.userId, token: args.token, attachedFileUrls: [documentUrl] });
   const card = buildDigiLockerMessages(document.extracted.documentType, document.extracted);
-  return withDigiLocker(args, { ...next, messages: [...prior, ...card, ...(next.messages ?? [])] }, depth + 1);
+  return withDigiLocker(args, { ...next, ...keptHistory(result), messages: [...prior, ...card, ...(next.messages ?? [])] }, depth + 1);
 }
+
+// A resume (the member back from DigiLocker) carries the whole conversation so far in `history`.
+// Answering a step on their behalf builds a new result from the next turn, which has none - keep it,
+// or the chat shows only the newest messages.
+function keptHistory(result) {
+  return result.history ? { history: result.history } : {};
+}
+
+// Why DigiLocker's driving licence cannot answer the address proof.
+function drivingLicenceGap(state) {
+  const licence = state.documents?.DRIVING_LICENCE;
+  if (licence) return licence.extracted?.address ? null : 'no_address';
+  return (state.failed ?? []).includes('DRVLC') ? 'read_failed' : 'not_shared';
+}
+
+const DIGILOCKER_ADDRESS_NOTICE = Object.freeze({
+  read_failed: { id: 'digilocker-dl-read-failed', text: DIGILOCKER_TEXT.drivingLicenceReadFailed },
+  no_address: { id: 'digilocker-dl-no-address', text: DIGILOCKER_TEXT.drivingLicenceNoAddress },
+});
 
 async function handleCore({ userId, token, message, attachedFileUrls, relocalize }) {
   // A blank message is not an answer to anything - Typebot rejects empty text on every input type,

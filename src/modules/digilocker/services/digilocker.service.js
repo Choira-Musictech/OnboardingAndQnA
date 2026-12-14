@@ -173,16 +173,19 @@ async function recordDeclined(userId) {
 }
 
 // For the chat: whether to offer DigiLocker, and what it gave. `documents` is keyed by this app's
-// document type (PAN, DRIVING_LICENCE).
+// document type (PAN, DRIVING_LICENCE); `failed` lists the DigiLocker doctypes that were shared but
+// could not be read (PANCR, DRVLC).
 async function chatState(userId) {
   if (!env.DIGILOCKER_ENABLED) return { eligible: false };
   const account = await userRepository.findById(userId);
   if (!isEligible(account)) return { eligible: false };
   const row = await digilockerRepository.findLatest(userId);
+  const result = row?.Status === DIGILOCKER_STATUS.COMPLETED ? parseResult(row) : null;
   return {
     eligible: true,
     status: row?.Status ?? null,
-    documents: row?.Status === DIGILOCKER_STATUS.COMPLETED ? parseResult(row)?.documents ?? {} : {},
+    documents: result?.documents ?? {},
+    failed: Array.isArray(result?.failed) ? result.failed : [],
   };
 }
 

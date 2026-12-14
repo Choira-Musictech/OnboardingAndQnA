@@ -60,6 +60,8 @@ export const DIGILOCKER_TEXT = Object.freeze({
   noPan: 'Your DigiLocker did not have a PAN card, so please upload it here.',
   saveFailed: 'We could not use the document from DigiLocker. Please upload it instead.',
   drivingLicenceAddress: 'We will use the driving licence from your DigiLocker as your address proof.',
+  drivingLicenceReadFailed: 'We could not get your driving licence from DigiLocker, so please choose and upload an address proof.',
+  drivingLicenceNoAddress: 'Your driving licence from DigiLocker does not show an address, so please choose and upload an address proof.',
   shared: 'Shared from DigiLocker',
 });
 
