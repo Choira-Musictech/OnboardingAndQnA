@@ -743,6 +743,22 @@ unambiguously name a *song* credit may fill those columns. Every other labelled 
 `allCredits`, which only decides whether the member is asked for an alias — generous there is safe,
 generous in the register is not. `test/musicCredits.test.js` pins this.
 
+**The label rules skip promo lines and the song/film lines.** A line shaped like a credit whose value
+is a sentence (`!`/`?`, or a part longer than six words, e.g. "The Hottest Bollywood Debutant - Mannara -
+is here to take your breath away! ...") is not a credit, and `Song:`/`Movie:` values fill only
+`songName`/`filmOrAlbum`, never `allCredits` — otherwise the member's "You're not listed in this song's
+credits" message lists the promo paragraph and the song's own name.
+
+**Gemini reads the description first; the label rules are the fallback.** Descriptions follow no
+format, so `readDescription()` also asks `gemini.service.js`'s `parseVideoDescription()` for the
+credits. Every name it returns must be written in the description itself (case/spacing ignored) and be
+at most six words, or it is dropped — Gemini can't add a name from what it knows. When it returns any
+such name, its list replaces the rules' `allCredits`; the writer columns (`composers`/`lyricists`/
+`producers`) still take the narrow label rules first and Gemini's reading only when the rules found no
+one. Gemini unconfigured, failing or empty → the rules alone, so the step never breaks. The log line
+`Read the YouTube description credits` says which (`source: gemini|rules`).
+`test/youtubeDescriptionGemini.test.js` pins this.
+
 > **A music page is NOT an isMusicVideo test.** `/youtube/raw` answers with an ordinary watch page
 > for a TED talk — but *also* for a real song that simply isn't on YouTube Music (verified live:
 > "Chaleya" returns no music renderer at all). So "no music renderer" means only *no credits from

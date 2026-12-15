@@ -13,8 +13,9 @@
 //   YouTube  GET /youtube/raw?url=<url> - the RAW InnerTube response.
 //            Nothing is structured for us here, so this module reads it:
 //            the music header for title/artist/year, and the description
-//            shelf for the label's own credit block, which is then
-//            parsed by label ("Music:", "Lyrics:", "Singers:").
+//            shelf for the label's own credit block, which Gemini reads
+//            (readDescription), with the label rules ("Music:",
+//            "Lyrics:", "Singers:") as the fallback.
 //
 //            FALLBACK: a video not registered on YouTube Music has no
 //            InnerTube music renderer at all (verified live: a real song,
@@ -38,6 +39,7 @@
 import { env } from '../../../config/env.js';
 import { logger } from '../../../utils/logger.js';
 import { parseYoutubeVideoId } from './youtube.service.js';
+import { parseVideoDescription } from './gemini.service.js';
 
 export const CREDIT_PLATFORMS = Object.freeze({ SPOTIFY: 'spotify', YOUTUBE: 'youtube' });
 
@@ -192,6 +194,14 @@ function splitNames(value) {
   ).filter((name) => name.length > 1 && /[a-z]/i.test(name));
 }
 
+// The longest credit seen in real descriptions is a company: "Sony Music Entertainment India Pvt.
+// Ltd." is six words.
+const MAX_NAME_WORDS = 6;
+
+function isSentence(value, parts) {
+  return /[!?]/.test(value) || parts.some((part) => part.split(/\s+/).length > MAX_NAME_WORDS);
+}
+
 // Reads the label's own credit block: lines shaped "Label: names". Copying labelled lines is
 // grounded - nothing here infers a credit that the description did not spell out.
 function parseDescription(description) {
@@ -214,19 +224,24 @@ function parseDescription(description) {
     const parts = splitNames(value);
     if (parts.length === 0) continue;
 
+    const rule = CREDIT_LABELS.find((entry) => entry.patterns.some((pattern) => pattern.test(label)));
+
+    // The song and film lines name the work, not a person, so they fill their own field only.
+    if (rule?.single) {
+      found[rule.field] ??= null;
+      found[rule.field] ||= text(value);
+      continue;
+    }
+
+    // A promo line ("Presenting: Mannara - is here to take your breath away! ...") has the same
+    // "Label: value" shape as a credit, but its value is a sentence, not names.
+    if (isSentence(value, parts)) continue;
+
     // Every labelled name is matchable, even from labels too ambiguous to fill a column - that only
     // decides whether the member is asked for an alias, never what is written to the register.
     everyone.push(...parts);
 
-    const rule = CREDIT_LABELS.find((entry) => entry.patterns.some((pattern) => pattern.test(label)));
-    if (!rule) continue;
-
-    if (rule.single) {
-      found[rule.field] ??= null;
-      found[rule.field] ||= text(value);
-    } else {
-      found[rule.field].push(...parts);
-    }
+    if (rule) found[rule.field].push(...parts);
   }
 
   return {
@@ -240,7 +255,46 @@ function parseDescription(description) {
   };
 }
 
-function normalizeYoutube(payload) {
+// Gemini reads the description whatever its format; the label rules above are the fallback when it is
+// unconfigured, down, or finds nothing. Every name Gemini gives is already checked against the
+// description (gemini.service.js), so its list replaces the rules' list rather than being mixed in.
+//
+// The writer columns are the exception: Author_Composer / Author_Lyricist go to the register, so
+// they take the narrow label rules first and Gemini's reading only when the rules found no one.
+async function readDescription(description, url) {
+  const rules = parseDescription(description);
+  const ai = await parseVideoDescription({ description });
+  if (description) logger.info({ url, source: ai ? 'gemini' : 'rules' }, 'Read the YouTube description credits');
+  if (!ai) return rules;
+
+  const firstFilled = (preferred, fallback) => (preferred.length ? preferred : fallback);
+  const composers = firstFilled(rules.composers, ai.composers);
+  const lyricists = firstFilled(rules.lyricists, ai.lyricists);
+  const producers = firstFilled(rules.producers, ai.producers);
+  const artists = firstFilled(ai.singers, rules.artists);
+
+  return {
+    composers,
+    lyricists,
+    artists,
+    producers,
+    songName: rules.songName ?? ai.songName,
+    filmOrAlbum: rules.filmOrAlbum ?? ai.filmOrAlbum,
+    allNames: names([
+      ...artists,
+      ...composers,
+      ...lyricists,
+      ...producers,
+      ...ai.singers,
+      ...ai.composers,
+      ...ai.lyricists,
+      ...ai.producers,
+      ...ai.others,
+    ]),
+  };
+}
+
+async function normalizeYoutube(payload, url) {
   // A music video answers with a YouTube Music browse page; a lecture or a vlog answers with an
   // ordinary watch page carrying no music renderer.
   //
@@ -253,7 +307,7 @@ function normalizeYoutube(payload) {
   if (!header && !shelf) return null;
 
   const description = runsText(shelf?.description);
-  const parsed = parseDescription(description);
+  const parsed = await readDescription(description, url);
 
   const headerTitle = runsText(header?.title);
   const headerArtist = runsText(header?.straplineTextOne);
@@ -312,7 +366,7 @@ async function fetchFromYoutubeDataApi(url) {
   const snippet = (await response.json().catch(() => null))?.items?.[0]?.snippet;
   if (!snippet) return null;
 
-  const parsed = parseDescription(snippet.description);
+  const parsed = await readDescription(text(snippet.description), url);
   const year = /^(\d{4})/.exec(snippet.publishedAt ?? '')?.[1];
 
   return {
@@ -335,7 +389,7 @@ export async function fetchYoutubeCredits(url) {
   const payload = await getJson(`/youtube/raw?url=${encodeURIComponent(url)}`, url);
   // A music page with an empty description still identifies the song via its header, so the
   // usability test is applied to what the header gave us.
-  const fromInnerTube = payload ? normalizeYoutube(payload) : null;
+  const fromInnerTube = payload ? await normalizeYoutube(payload, url) : null;
   if (fromInnerTube && hasUsableCredits(fromInnerTube)) return fromInnerTube;
 
   const fromDataApi = await fetchFromYoutubeDataApi(url);
