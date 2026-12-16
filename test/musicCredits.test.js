@@ -15,11 +15,15 @@
 // ==================================================================
 import { test, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  fetchSpotifyCredits,
-  fetchYoutubeCredits,
-  hasUsableCredits,
-} from '../src/modules/work/services/musicCredits.service.js';
+
+// This file covers the label rules. Gemini's reading of a description is covered in
+// youtubeDescriptionGemini.test.js, so it is switched off here whatever the local .env holds.
+process.env.GEMINI_API_KEY = '';
+
+const { fetchSpotifyCredits, fetchYoutubeCredits, hasUsableCredits } = await import(
+  '../src/modules/work/services/musicCredits.service.js'
+);
+const { describeCredits } = await import('../src/modules/conversation/services/typebot/workLinkGate.js');
 
 const realFetch = global.fetch;
 afterEach(() => {
@@ -193,6 +197,47 @@ test('a studio suffix is stripped and URL lines are not credits', async () => {
   );
   // "Spotify - https://..." is a link line, not a credit.
   assert.equal(credits.allCredits.some((n) => /^Spotify$/i.test(n)), false);
+});
+
+// The real description of jbKv8n7Kg6I (Saanson Ko, Zid): the promo line and the song/film lines
+// used to show up as the member's "credits".
+const PROMO_DESCRIPTION = [
+  "The Hottest Bollywood Debutant - Mannara - is here to take your breath away! Check her out in the sizzling video of the love song 'Saanson Ko' from the Bollywood flick Zid. Arijit Singh's magical voice, Shakeel Azmi's soulful lyrics and Sharib Toshi's haunting melody make this one of the most romantic love song ever.",
+  '',
+  'Song Name - Saanson Ko',
+  'Movie - Zid',
+  'Singer - ArijitSingh',
+  'Lyrics - Shakeel Azmi',
+  'Music Composer - Sharib - Toshi',
+  'Director - Vivek Agnihotri',
+  'Studio - Benaras Mediaworks',
+  'Producer - Anubhav Sinha',
+  'Music Label - Sony Music Entertainment India Pvt. Ltd.',
+  '',
+  '© 2014 Sony Music Entertainment India Pvt. Ltd.',
+  '',
+  'Like us:',
+  'Facebook: https://www.facebook.com/SonyMusicIndia',
+].join('\n');
+
+test('a promo sentence, the song and the film are not credits', async () => {
+  mockJson(200, musicPage(PROMO_DESCRIPTION));
+  const credits = await fetchYoutubeCredits('https://www.youtube.com/watch?v=ElZfdU54Cp8');
+
+  assert.equal(credits.allCredits.some((name) => /[!?]|is here to|soulful lyrics/i.test(name)), false);
+  assert.equal(credits.allCredits.includes('Saanson Ko'), false, 'the song is not a person');
+  assert.equal(credits.allCredits.includes('Zid'), false, 'the film is not a person');
+  assert.equal(credits.filmOrAlbum, 'Zid', 'the film still fills its own field');
+
+  for (const name of ['ArijitSingh', 'Shakeel Azmi', 'Sharib - Toshi', 'Anubhav Sinha', 'Sony Music Entertainment India Pvt. Ltd.']) {
+    assert.ok(credits.allCredits.includes(name), `${name} is still matchable`);
+  }
+  assert.deepEqual(credits.lyricists, ['Shakeel Azmi']);
+  assert.deepEqual(credits.composers, ['Sharib - Toshi']);
+
+  const message = describeCredits({ credits: credits.allCredits, artists: credits.artists });
+  assert.doesNotMatch(message, /take your breath away|Saanson Ko|Zid/);
+  assert.match(message, /Shakeel Azmi/);
 });
 
 test('a watch page yields no credits - but that is not a verdict on the video', async () => {

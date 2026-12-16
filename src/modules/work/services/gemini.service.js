@@ -1,5 +1,6 @@
 // ==================================================================
-// Gemini, used strictly as a *parser* for YouTube video titles.
+// Gemini, used strictly as a *parser* for YouTube video titles and
+// descriptions (parseVideoDescription, near the end of this file).
 //
 // A YouTube title carries the song, the film/album and the credits all
 // mashed into one string - "Kesariya - Brahmastra | Arijit Singh |
@@ -88,4 +89,101 @@ function nonEmpty(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
-export const geminiService = { isGeminiConfigured, parseVideoTitle };
+// --- Video description -------------------------------------------------------
+
+// A label writes its credit block however it likes ("Singer - X", "♪ Vocals: X", "Music Composer ~ X"),
+// next to promo sentences, links and hashtags. Gemini reads the meaning instead of one format. The
+// same two rules as the title apply: text only, and only what the description itself says.
+const DESCRIPTION_PROMPT = [
+  'You are given ONLY the description of a YouTube music video.',
+  'List the people and companies the description credits for this song or video:',
+  'singers, music composers, lyricists, producers, and others such as the director, studio or music label.',
+  'Ignore promotional sentences, hashtags, links, social media handles and copyright lines.',
+  'Copy every name exactly as written in the description. Never add knowledge from outside the input.',
+  'Put a name in composers only when the description labels it as music or composer,',
+  'and in lyricists only when it is labelled as lyrics or lyricist.',
+  'A name labelled only "Written by" goes in others.',
+  'Return JSON: {"songName": string|null, "filmOrAlbum": string|null, "singers": string[],',
+  '"composers": string[], "lyricists": string[], "producers": string[], "others": string[]}',
+].join(' ');
+
+// Enough for any credit block; a long description is mostly links and promo text.
+const MAX_DESCRIPTION_CHARS = 5000;
+const MAX_NAME_WORDS = 6;
+
+// "Shakeel  Azmi's" and "shakeel azmi" compare equal: case, spacing and quote style differ between
+// a description and what Gemini copies out of it.
+function comparable(value) {
+  return String(value)
+    .toLowerCase()
+    .replace(/[‘’`´]/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// A name is kept only when it is written in the description and reads like a name, so nothing Gemini
+// recalls or paraphrases reaches the register or the member's credit list.
+function groundedIn(description) {
+  const haystack = comparable(description);
+  const isGrounded = (value) => {
+    const name = nonEmpty(value);
+    if (!name || /[!?]/.test(name)) return null;
+    if (name.split(/\s+/).length > MAX_NAME_WORDS) return null;
+    return haystack.includes(comparable(name)) ? name : null;
+  };
+  const list = (value) => [...new Set((Array.isArray(value) ? value : []).map(isGrounded).filter(Boolean))];
+  return { one: isGrounded, list };
+}
+
+// Returns { songName, filmOrAlbum, singers[], composers[], lyricists[], producers[], others[] }, every
+// value found in the description, or null when Gemini is unconfigured, fails, or finds no credit.
+// Never throws: the caller reads the description by its labels instead.
+export async function parseVideoDescription({ description }) {
+  if (!isGeminiConfigured() || !nonEmpty(description)) return null;
+
+  const input = description.slice(0, MAX_DESCRIPTION_CHARS);
+  const body = {
+    contents: [{ parts: [{ text: `${DESCRIPTION_PROMPT}\n\nDESCRIPTION:\n${input}` }] }],
+    generationConfig: { responseMimeType: 'application/json', temperature: 0 },
+  };
+
+  try {
+    const response = await fetch(
+      `${API_BASE}/${env.GEMINI_MODEL}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(env.GEMINI_REQUEST_TIMEOUT_MS),
+      },
+    );
+
+    if (!response.ok) {
+      logger.warn({ status: response.status }, 'Gemini description parse failed, reading the credit labels instead');
+      return null;
+    }
+
+    const payload = await response.json();
+    const text = payload?.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!text) return null;
+
+    const parsed = JSON.parse(text);
+    const grounded = groundedIn(input);
+    const result = {
+      songName: grounded.one(parsed?.songName),
+      filmOrAlbum: grounded.one(parsed?.filmOrAlbum),
+      singers: grounded.list(parsed?.singers),
+      composers: grounded.list(parsed?.composers),
+      lyricists: grounded.list(parsed?.lyricists),
+      producers: grounded.list(parsed?.producers),
+      others: grounded.list(parsed?.others),
+    };
+    const anyCredit = ['singers', 'composers', 'lyricists', 'producers', 'others'].some((key) => result[key].length);
+    return anyCredit ? result : null;
+  } catch (err) {
+    logger.warn({ err }, 'Gemini description parse errored, reading the credit labels instead');
+    return null;
+  }
+}
+
+export const geminiService = { isGeminiConfigured, parseVideoTitle, parseVideoDescription };
